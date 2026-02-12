@@ -2,8 +2,49 @@ import { NextResponse } from 'next/server';
 
 const API_KEY = process.env.GOOGLE_SHEETS_API_KEY;
 const SHEET_ID = process.env.GOOGLE_SHEET_ID;
+const SERVICE_EMAIL = process.env.GOOGLE_SERVICE_EMAIL;
+const PRIVATE_KEY = (process.env.GOOGLE_PRIVATE_KEY || '').replace(/\\n/g, '\n');
 const BASE = `https://sheets.googleapis.com/v4/spreadsheets/${SHEET_ID}`;
 
+// ── JWT Token Generation ──────────────────────────────────────
+async function getAccessToken() {
+  const now = Math.floor(Date.now() / 1000);
+  const header = { alg: 'RS256', typ: 'JWT' };
+  const payload = {
+    iss: SERVICE_EMAIL,
+    scope: 'https://www.googleapis.com/auth/spreadsheets',
+    aud: 'https://oauth2.googleapis.com/token',
+    iat: now,
+    exp: now + 3600,
+  };
+
+  const encode = (obj) => Buffer.from(JSON.stringify(obj)).toString('base64url');
+  const unsigned = `${encode(header)}.${encode(payload)}`;
+
+  // Sign with RSA-SHA256
+  const { createSign } = await import('crypto');
+  const sign = createSign('RSA-SHA256');
+  sign.update(unsigned);
+  const signature = sign.sign(PRIVATE_KEY, 'base64url');
+
+  const jwt = `${unsigned}.${signature}`;
+
+  // Exchange JWT for access token
+  const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer&assertion=${jwt}`,
+  });
+
+  const tokenData = await tokenRes.json();
+  if (tokenData.error) {
+    console.error('Token error:', tokenData);
+    throw new Error(`Token error: ${tokenData.error_description || tokenData.error}`);
+  }
+  return tokenData.access_token;
+}
+
+// ── GET — Read from sheets (uses API key) ─────────────────────
 export async function GET() {
   try {
     const [metricsRes, testsRes, backlogRes] = await Promise.all([
@@ -15,10 +56,6 @@ export async function GET() {
     const metricsData = await metricsRes.json();
     const testsData = await testsRes.json();
     const backlogData = await backlogRes.json();
-
-    console.log('Metrics raw:', JSON.stringify(metricsData));
-    console.log('Tests raw:', JSON.stringify(testsData).slice(0, 500));
-    console.log('Backlog raw:', JSON.stringify(backlogData).slice(0, 500));
 
     const metricsRows = metricsData.values || [];
     let cvr = 0, aov = 0;
@@ -65,8 +102,6 @@ export async function GET() {
         status: row[7] || 'Idea',
       }));
 
-    console.log(`Parsed: cvr=${cvr}, aov=${aov}, tests=${tests.length}, backlog=${backlog.length}`);
-
     return NextResponse.json({ cvr, aov, tests, backlog });
   } catch (error) {
     console.error('Sheets API error:', error);
@@ -74,8 +109,10 @@ export async function GET() {
   }
 }
 
+// ── POST — Append new row (uses service account) ──────────────
 export async function POST(request) {
   try {
+    const token = await getAccessToken();
     const body = await request.json();
     const { type, data } = body;
 
@@ -102,20 +139,33 @@ export async function POST(request) {
     }
 
     const res = await fetch(
-      `${BASE}/values/${range}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS&key=${API_KEY}`,
-      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ values }) }
+      `${BASE}/values/${range}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`,
+        },
+        body: JSON.stringify({ values }),
+      }
     );
 
     const result = await res.json();
+    if (result.error) {
+      console.error('Sheets append error:', result.error);
+      return NextResponse.json({ error: result.error.message }, { status: 400 });
+    }
     return NextResponse.json({ success: true, result });
   } catch (error) {
     console.error('Sheets write error:', error);
-    return NextResponse.json({ error: 'Failed to write data' }, { status: 500 });
+    return NextResponse.json({ error: 'Failed to write data', details: String(error) }, { status: 500 });
   }
 }
 
+// ── PUT — Update existing row (uses service account) ──────────
 export async function PUT(request) {
   try {
+    const token = await getAccessToken();
     const body = await request.json();
     const { type, rowIndex, data } = body;
 
@@ -144,15 +194,26 @@ export async function PUT(request) {
     }
 
     const res = await fetch(
-      `${BASE}/values/${range}?valueInputOption=USER_ENTERED&key=${API_KEY}`,
-      { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ values }) }
+      `${BASE}/values/${range}?valueInputOption=USER_ENTERED`,
+      {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`,
+        },
+        body: JSON.stringify({ values }),
+      }
     );
 
     const result = await res.json();
+    if (result.error) {
+      console.error('Sheets update error:', result.error);
+      return NextResponse.json({ error: result.error.message }, { status: 400 });
+    }
     return NextResponse.json({ success: true, result });
   } catch (error) {
     console.error('Sheets update error:', error);
-    return NextResponse.json({ error: 'Failed to update data' }, { status: 500 });
+    return NextResponse.json({ error: 'Failed to update data', details: String(error) }, { status: 500 });
   }
 }
 
