@@ -253,7 +253,7 @@ export default function Dashboard() {
     try {
       const res = await fetch('/api/sheets');
       const data = await res.json();
-      if (data.cvr !== undefined) setCvr(data.cvr * 100); // Sheet stores as decimal
+      if (data.cvr !== undefined) setCvr(data.cvr < 1 ? data.cvr * 100 : data.cvr); // Handle both decimal (0.042) and percentage (4.2) formats
       if (data.aov !== undefined) setAov(data.aov);
       if (data.tests) setTests(data.tests);
       if (data.backlog) setBacklog(data.backlog);
