@@ -6,28 +6,34 @@ const BASE = `https://sheets.googleapis.com/v4/spreadsheets/${SHEET_ID}`;
 
 export async function GET() {
   try {
-    // Fetch all three sheets in parallel
     const [metricsRes, testsRes, backlogRes] = await Promise.all([
-      fetch(`${BASE}/values/Metrics!B6:C11?key=${API_KEY}`),
-      fetch(`${BASE}/values/'Test Log'!A3:M200?key=${API_KEY}`),
-      fetch(`${BASE}/values/'Test Backlog'!A3:H200?key=${API_KEY}`),
+      fetch(`${BASE}/values/Metrics!C6:C7?key=${API_KEY}`),
+      fetch(`${BASE}/values/'Test Log'!A4:M200?key=${API_KEY}`),
+      fetch(`${BASE}/values/'Test Backlog'!A4:H200?key=${API_KEY}`),
     ]);
 
     const metricsData = await metricsRes.json();
     const testsData = await testsRes.json();
     const backlogData = await backlogRes.json();
 
-    // Parse metrics
+    console.log('Metrics raw:', JSON.stringify(metricsData));
+    console.log('Tests raw:', JSON.stringify(testsData).slice(0, 500));
+    console.log('Backlog raw:', JSON.stringify(backlogData).slice(0, 500));
+
     const metricsRows = metricsData.values || [];
     let cvr = 0, aov = 0;
-    if (metricsRows.length >= 1) cvr = parseFloat(metricsRows[0]?.[1]) || 0;
-    if (metricsRows.length >= 2) aov = parseFloat(String(metricsRows[1]?.[1]).replace(/[$,]/g, '')) || 0;
+    if (metricsRows.length >= 1) {
+      const cvrVal = String(metricsRows[0]?.[0] || '0').replace(/[%$,]/g, '');
+      cvr = parseFloat(cvrVal) || 0;
+    }
+    if (metricsRows.length >= 2) {
+      const aovVal = String(metricsRows[1]?.[0] || '0').replace(/[$,]/g, '');
+      aov = parseFloat(aovVal) || 0;
+    }
 
-    // Parse tests — row 0 is headers, data starts at row 1
     const testRows = testsData.values || [];
-    const testHeaders = testRows[0] || [];
-    const tests = testRows.slice(1)
-      .filter(row => row[2] && row[2].trim() !== '') // must have a Test Name
+    const tests = testRows
+      .filter(row => row.length >= 3 && row[2] && String(row[2]).trim() !== '')
       .map((row, i) => ({
         id: i + 1,
         testNum: row[0] || '',
@@ -45,10 +51,9 @@ export async function GET() {
         notes: row[12] || '',
       }));
 
-    // Parse backlog — row 0 is headers
     const backlogRows = backlogData.values || [];
-    const backlog = backlogRows.slice(1)
-      .filter(row => row[1] && row[1].trim() !== '') // must have an Idea
+    const backlog = backlogRows
+      .filter(row => row.length >= 2 && row[1] && String(row[1]).trim() !== '')
       .map((row, i) => ({
         id: i + 1,
         stage: mapStageToKey(row[0] || ''),
@@ -57,17 +62,18 @@ export async function GET() {
         ease: parseInt(row[3]) || 3,
         importance: parseInt(row[4]) || 3,
         likelihood: parseInt(row[5]) || 3,
-        status: row[7] || 'Idea', // col 6 is Score (formula), col 7 is Status
+        status: row[7] || 'Idea',
       }));
+
+    console.log(`Parsed: cvr=${cvr}, aov=${aov}, tests=${tests.length}, backlog=${backlog.length}`);
 
     return NextResponse.json({ cvr, aov, tests, backlog });
   } catch (error) {
     console.error('Sheets API error:', error);
-    return NextResponse.json({ error: 'Failed to fetch data' }, { status: 500 });
+    return NextResponse.json({ error: 'Failed to fetch data', details: String(error) }, { status: 500 });
   }
 }
 
-// POST — append a new test or backlog item
 export async function POST(request) {
   try {
     const body = await request.json();
@@ -78,31 +84,18 @@ export async function POST(request) {
     if (type === 'test') {
       range = "'Test Log'!A:M";
       values = [[
-        data.testNum || '',
-        mapKeyToStage(data.stage) || '',
-        data.name || '',
-        data.hypothesis || '',
-        data.whatChanged || '',
-        data.benchmark || '',
-        data.result || '',
-        data.lift || '',
-        data.impact || 'CVR',
-        data.status || 'Planned',
-        data.startDate || '',
-        data.endDate || '',
+        data.testNum || '', mapKeyToStage(data.stage) || '', data.name || '',
+        data.hypothesis || '', data.whatChanged || '', data.benchmark || '',
+        data.result || '', data.lift || '', data.impact || 'CVR',
+        data.status || 'Planned', data.startDate || '', data.endDate || '',
         data.notes || '',
       ]];
     } else if (type === 'backlog') {
       range = "'Test Backlog'!A:H";
       values = [[
-        mapKeyToStage(data.stage) || '',
-        data.idea || '',
-        data.hypothesis || '',
-        data.ease || 3,
-        data.importance || 3,
-        data.likelihood || 3,
-        '', // Score column — formula in sheet
-        data.status || 'Idea',
+        mapKeyToStage(data.stage) || '', data.idea || '', data.hypothesis || '',
+        data.ease || 3, data.importance || 3, data.likelihood || 3,
+        '', data.status || 'Idea',
       ]];
     } else {
       return NextResponse.json({ error: 'Invalid type' }, { status: 400 });
@@ -110,11 +103,7 @@ export async function POST(request) {
 
     const res = await fetch(
       `${BASE}/values/${range}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS&key=${API_KEY}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ values }),
-      }
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ values }) }
     );
 
     const result = await res.json();
@@ -125,7 +114,6 @@ export async function POST(request) {
   }
 }
 
-// PUT — update an existing row
 export async function PUT(request) {
   try {
     const body = await request.json();
@@ -134,36 +122,22 @@ export async function PUT(request) {
     let range, values;
 
     if (type === 'test') {
-      // rowIndex is 0-based from data rows, sheet data starts at row 4 (row 1=title, 2=subtitle, 3=headers)
       const sheetRow = rowIndex + 4;
       range = `'Test Log'!A${sheetRow}:M${sheetRow}`;
       values = [[
-        data.testNum || '',
-        mapKeyToStage(data.stage) || '',
-        data.name || '',
-        data.hypothesis || '',
-        data.whatChanged || '',
-        data.benchmark || '',
-        data.result || '',
-        data.lift || '',
-        data.impact || 'CVR',
-        data.status || 'Planned',
-        data.startDate || '',
-        data.endDate || '',
+        data.testNum || '', mapKeyToStage(data.stage) || '', data.name || '',
+        data.hypothesis || '', data.whatChanged || '', data.benchmark || '',
+        data.result || '', data.lift || '', data.impact || 'CVR',
+        data.status || 'Planned', data.startDate || '', data.endDate || '',
         data.notes || '',
       ]];
     } else if (type === 'backlog') {
       const sheetRow = rowIndex + 4;
       range = `'Test Backlog'!A${sheetRow}:H${sheetRow}`;
       values = [[
-        mapKeyToStage(data.stage) || '',
-        data.idea || '',
-        data.hypothesis || '',
-        data.ease || 3,
-        data.importance || 3,
-        data.likelihood || 3,
-        '', // Score
-        data.status || 'Idea',
+        mapKeyToStage(data.stage) || '', data.idea || '', data.hypothesis || '',
+        data.ease || 3, data.importance || 3, data.likelihood || 3,
+        '', data.status || 'Idea',
       ]];
     } else {
       return NextResponse.json({ error: 'Invalid type' }, { status: 400 });
@@ -171,11 +145,7 @@ export async function PUT(request) {
 
     const res = await fetch(
       `${BASE}/values/${range}?valueInputOption=USER_ENTERED&key=${API_KEY}`,
-      {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ values }),
-      }
+      { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ values }) }
     );
 
     const result = await res.json();
@@ -187,16 +157,15 @@ export async function PUT(request) {
 }
 
 function mapStageToKey(stage) {
-  const map = {
-    'Ad → Opt-In': 'ad-optin',
-    'Opt-In → Checkout': 'optin-checkout',
-    'Checkout → Purchase': 'checkout-purchase',
-    'Order Bumps': 'order-bumps',
-    'Upsell 1 / DS1': 'upsell1-ds1',
-    'Upsell 2 (MitoBurn)': 'upsell2',
-    'Booking Page': 'booking',
-  };
-  return map[stage] || 'ad-optin';
+  const s = String(stage).trim();
+  if (s.includes('Ad') && s.includes('Opt')) return 'ad-optin';
+  if (s.includes('Opt') && s.includes('Checkout')) return 'optin-checkout';
+  if (s.includes('Checkout') && s.includes('Purchase')) return 'checkout-purchase';
+  if (s.includes('Order') || s.includes('Bump')) return 'order-bumps';
+  if (s.includes('Upsell 1') || s.includes('DS1') || s.includes('Downsell')) return 'upsell1-ds1';
+  if (s.includes('Upsell 2') || s.includes('Mito')) return 'upsell2';
+  if (s.includes('Booking')) return 'booking';
+  return 'ad-optin';
 }
 
 function mapKeyToStage(key) {
